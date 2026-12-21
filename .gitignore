@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment & secrets
+.env
+backend/.env
+*.json.secret
+
+# Local data & vector stores
+data/
+backend/data/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Logs
+*.log
+.neon
+node_modules/
+.env.local

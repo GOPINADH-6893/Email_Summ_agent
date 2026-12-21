@@ -1,0 +1,17 @@
+.git/
+.venv/
+backend/.venv/
+backend/.env
+.env
+.env.local
+.neon
+node_modules/
+frontend/node_modules/
+frontend/dist/
+data/
+backend/data/
+sample_data/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log

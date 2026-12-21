@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: meeting-prep-agent
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-3.6-flash
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: NIM_MODEL
+        value: nvidia/nemotron-3-ultra-550b-a55b
+      - key: VECTOR_BACKEND
+        value: pgvector
+      - key: GOOGLE_REDIRECT_URI
+        value: auto
+      - key: FRONTEND_URL
+        value: auto
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false

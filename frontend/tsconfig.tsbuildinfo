@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/documentpreviewdrawer.tsx","./src/pages/chatpage.tsx","./src/pages/dashboardpage.tsx","./src/pages/documentspage.tsx","./src/pages/graphexplorerpage.tsx","./src/pages/meetingpreppage.tsx"],"version":"5.9.3"}
