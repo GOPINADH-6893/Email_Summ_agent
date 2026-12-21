@@ -46,16 +46,22 @@ _FALLBACK_MEMORY = MemorySaver()
 def get_checkpointer() -> Iterator[Any]:
     """Yield a PostgresSaver checkpointer in production, falling back to MemorySaver if unavailable."""
     settings = get_settings()
-    if settings.database_url.startswith("postgresql"):
+    if settings.database_url.startswith("postgres"):
+        from contextlib import ExitStack
+
+        stack = ExitStack()
         try:
             from langgraph.checkpoint.postgres import PostgresSaver
 
-            with PostgresSaver.from_conn_string(settings.psycopg_conninfo) as saver:
-                saver.setup()
-                yield saver
-                return
+            saver = stack.enter_context(PostgresSaver.from_conn_string(settings.psycopg_conninfo))
+            saver.setup()
         except Exception as exc:
+            stack.close()
             logger.warning("PostgresSaver unavailable (%s); falling back to MemorySaver.", exc)
+        else:
+            with stack:
+                yield saver
+            return
     yield _FALLBACK_MEMORY
 
 

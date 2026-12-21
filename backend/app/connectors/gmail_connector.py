@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import logging
+import random
+import time
 from datetime import datetime, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 from typing import Any
@@ -14,13 +16,33 @@ from googleapiclient.errors import HttpError
 
 from app.connectors.base import SyncSummary
 from app.core.config import get_settings
-from app.db.models import MailAccount, SyncJob
+from app.db.models import EmailMetadata, MailAccount, SyncJob
 from app.db.session import get_session_factory
+from app.db.vector_store import get_vector_store
 from app.parsers.base import ParsedAttachment, ParsedEmail
 from app.parsers.email_parser import _strip_html
 from app.services.ingestion_service import ingest_api_email
 
 logger = logging.getLogger(__name__)
+
+
+def _execute_with_backoff(request: Any, max_retries: int = 5) -> Any:
+    """Execute a Gmail API request with exponential backoff on 403/429 rate limits."""
+    for attempt in range(max_retries + 1):
+        try:
+            return request.execute()
+        except HttpError as exc:
+            status = getattr(exc.resp, "status", None)
+            err_text = str(exc).lower()
+            is_rate_limit = status == 429 or (
+                status == 403
+                and ("ratelimitexceeded" in err_text or "userratelimitexceeded" in err_text or "quota" in err_text)
+            )
+            if not is_rate_limit or attempt >= max_retries:
+                raise
+            delay = min(32.0, (2 ** attempt) * 1.5 + random.uniform(0.1, 0.8))
+            logger.warning("Gmail API rate limit hit (attempt %d/%d); sleeping %.1fs", attempt + 1, max_retries, delay)
+            time.sleep(delay)
 
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 _PKCE_STATE_VERIFIERS: dict[str, str] = {}
@@ -74,12 +96,11 @@ def _extract_parts(
         if body.get("data"):
             att_bytes = _decode_b64url(body["data"])
         else:
-            att_resp = (
+            att_resp = _execute_with_backoff(
                 service.users()
                 .messages()
                 .attachments()
                 .get(userId=user_id, messageId=msg_id, id=body["attachmentId"])
-                .execute()
             )
             att_bytes = _decode_b64url(att_resp.get("data"))
         if att_bytes:
@@ -256,22 +277,34 @@ class GmailConnector:
                     if not page_token:
                         break
 
-            # Deduplicate message IDs preserving order
+            # Deduplicate message IDs preserving order and skip messages already stored in DB
             unique_ids = list(dict.fromkeys(message_ids))[:max_messages]
+            existing_provider_ids = {
+                row[0]
+                for row in db.query(EmailMetadata.provider_message_id)
+                .filter(
+                    EmailMetadata.account_id == account_id,
+                    EmailMetadata.provider_message_id.isnot(None),
+                )
+                .all()
+            }
+            pending_ids = [mid for mid in unique_ids if mid not in existing_provider_ids]
+            skipped_count = len(unique_ids) - len(pending_ids)
             job.total_estimated = len(unique_ids)
+            job.processed_count = skipped_count
             db.commit()
 
-            processed = 0
+            vector_store = get_vector_store()
+            processed = skipped_count
             new_emails = 0
             new_atts = 0
 
-            for msg_id in unique_ids:
+            for idx, msg_id in enumerate(pending_ids):
+                if idx > 0:
+                    time.sleep(0.08)
                 try:
-                    full_msg = (
-                        service.users()
-                        .messages()
-                        .get(userId="me", id=msg_id, format="full")
-                        .execute()
+                    full_msg = _execute_with_backoff(
+                        service.users().messages().get(userId="me", id=msg_id, format="full")
                     )
                     payload = full_msg.get("payload") or {}
                     headers = _header_map(payload.get("headers") or [])
@@ -321,6 +354,7 @@ class GmailConnector:
                         provider_message_id=msg_id,
                         labels=full_msg.get("labelIds") or [],
                         use_llm_classifier=False,  # Fast rule classification during bulk sync
+                        vector_store=vector_store,
                     )
                     new_emails += 1
                     new_atts += att_added
@@ -366,15 +400,20 @@ class GmailConnector:
 
         total_emails = 0
         total_atts = 0
+        vector_store = get_vector_store()
         for account in accounts:
             creds = self._build_credentials(account)
             service = build("gmail", "v1", credentials=creds, cache_discovery=False)
-            resp = service.users().messages().list(userId="me", q=query, maxResults=min(max_results, 100)).execute()
+            resp = _execute_with_backoff(
+                service.users().messages().list(userId="me", q=query, maxResults=min(max_results, 100))
+            )
             for m in resp.get("messages", []):
                 msg_id = m.get("id")
                 if not msg_id:
                     continue
-                full_msg = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+                full_msg = _execute_with_backoff(
+                    service.users().messages().get(userId="me", id=msg_id, format="full")
+                )
                 payload = full_msg.get("payload") or {}
                 headers = _header_map(payload.get("headers") or [])
                 subject = headers.get("subject") or "(No Subject)"
@@ -412,6 +451,7 @@ class GmailConnector:
                     provider_message_id=msg_id,
                     labels=full_msg.get("labelIds") or [],
                     use_llm_classifier=False,
+                    vector_store=vector_store,
                 )
                 total_emails += 1
                 total_atts += att_added

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
@@ -129,6 +131,24 @@ def trigger_mail_sync(
         raise HTTPException(status_code=404, detail="Mail account not found")
     if account.provider != "gmail":
         raise HTTPException(status_code=400, detail=f"Provider '{account.provider}' connector is not active yet.")
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
+    active_job = (
+        db.query(SyncJob)
+        .filter(
+            SyncJob.account_id == account.id,
+            SyncJob.status.in_(["pending", "running"]),
+            SyncJob.started_at >= cutoff,
+        )
+        .order_by(SyncJob.started_at.desc())
+        .first()
+    )
+    if active_job:
+        return {
+            "job_id": active_job.id,
+            "status": active_job.status,
+            "account_id": account.id,
+        }
 
     job = SyncJob(
         account_id=account.id,

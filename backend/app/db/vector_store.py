@@ -270,6 +270,12 @@ class PgVectorStore:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM document_chunks WHERE document_id = %s", (document_id,))
 
+    def indexed_document_ids(self) -> set[str]:
+        with self._psycopg.connect(self._conninfo) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT DISTINCT document_id FROM document_chunks WHERE document_id <> ''")
+                return {str(r[0]) for r in cur.fetchall()}
+
 
 _vector_store: VectorStore | None = None
 
@@ -278,8 +284,20 @@ def get_vector_store() -> VectorStore:
     global _vector_store
     if _vector_store is None:
         settings = get_settings()
-        if settings.vector_backend == "pgvector":
+        backend = settings.vector_backend.strip().lower()
+        if backend == "pgvector":
             _vector_store = PgVectorStore()
         else:
-            _vector_store = ChromaVectorStore()
+            try:
+                _vector_store = ChromaVectorStore()
+            except ImportError as exc:
+                if settings.database_url.startswith("postgres"):
+                    logger.warning(
+                        "VECTOR_BACKEND=%s requested but chromadb is unavailable (%s); using PgVectorStore.",
+                        settings.vector_backend,
+                        exc,
+                    )
+                    _vector_store = PgVectorStore()
+                else:
+                    raise
     return _vector_store
