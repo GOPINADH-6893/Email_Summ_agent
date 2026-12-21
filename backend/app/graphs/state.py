@@ -14,6 +14,7 @@ class MeetingAgentState(TypedDict, total=False):
     region: str
     reporting_period: str
     meeting_context: str
+    focus_categories: list[str]
 
     # Routing flags
     needs_quantitative: bool

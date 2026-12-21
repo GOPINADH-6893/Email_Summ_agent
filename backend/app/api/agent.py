@@ -20,6 +20,7 @@ class BriefRequest(BaseModel):
     reporting_period: str = "latest"
     meeting_context: str = ""
     prompt: str = ""
+    focus_categories: list[str] = []
 
 
 class ChatRequest(BaseModel):
@@ -28,6 +29,7 @@ class ChatRequest(BaseModel):
     region: str = "China"
     reporting_period: str = "latest"
     brief_id: str | None = None
+    focus_categories: list[str] = []
 
 
 @router.get("/dashboard")
@@ -100,6 +102,7 @@ def generate_meeting_brief(req: BriefRequest, db: Session = Depends(get_db)):
                 "region": req.region,
                 "reporting_period": req.reporting_period,
                 "meeting_context": req.meeting_context,
+                "focus_categories": req.focus_categories,
             },
             config={"configurable": {"thread_id": thread_id}},
         )
@@ -184,6 +187,7 @@ def ask_documents(req: ChatRequest, db: Session = Depends(get_db)):
                 "region": region,
                 "reporting_period": period,
                 "meeting_context": meeting_context,
+                "focus_categories": req.focus_categories,
             },
             config={"configurable": {"thread_id": thread_id}},
         )

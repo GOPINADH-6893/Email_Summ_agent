@@ -182,6 +182,8 @@ export const api = {
   getDashboard: () => request<DashboardStats>("/dashboard"),
   loadSampleData: () => request<{ loaded: number }>("/documents/load-sample", { method: "POST" }),
   clearSampleData: () => request<{ cleared: number }>("/documents/clear-samples", { method: "DELETE" }),
+  clearAllData: () =>
+    request<{ cleared_documents: number; sync_cursors_reset: boolean }>("/documents/clear", { method: "POST" }),
   listDocuments: (params: Record<string, string>) => {
     const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
     return request<DocumentSummary[]>(`/documents${qs ? `?${qs}` : ""}`);
@@ -210,6 +212,7 @@ export const api = {
     reporting_period: string;
     meeting_context: string;
     prompt: string;
+    focus_categories?: string[];
   }) =>
     request<MeetingBriefDetail>("/agent/brief", {
       method: "POST",
@@ -224,6 +227,7 @@ export const api = {
     region: string;
     reporting_period: string;
     brief_id?: string | null;
+    focus_categories?: string[];
   }) =>
     request<ChatResponse>("/agent/chat", {
       method: "POST",

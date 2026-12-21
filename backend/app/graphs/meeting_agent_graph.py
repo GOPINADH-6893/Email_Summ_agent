@@ -79,7 +79,81 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _detect_query_intent(user_query: str, region: str, reporting_period: str) -> dict[str, Any]:
+_FOCUS_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "Value": ("value", "revenue", "net sales", "sales value", "gmv", "asp", "margin", "price"),
+    "Volume": ("volume", "units", "packs", "cases", "qty", "quantity", "shipments", "sell-out", "sell-in"),
+    "Inventory": ("inventory", "stock", "doh", "days on hand", "cover", "overstock", "stockout", "destocking"),
+    "Sales Performance": ("sales performance", "sales", "target", "attainment", "quota", "mom", "yoy"),
+    "HCP Insights": ("hcp", "physician", "doctor", "kol", "medical", "hospital", "clinic", "prescrib", "speaker", "cme", "formulary"),
+    "Market Updates": ("market", "competitor", "vbp", "tender", "regulation", "policy", "reimbursement", "share"),
+    "Regional Feedback": ("feedback", "regional team", "field team", "distributor", "rep feedback", "bottleneck"),
+    "Business Risks": ("risk", "concern", "delay", "shortage", "pressure", "headwind", "compliance", "audit", "warning"),
+    "Opportunities": ("opportunity", "opportunities", "upside", "launch", "expansion", "acceleration", "growth driver"),
+}
+_QUANT_CATEGORIES = {"Value", "Volume", "Inventory", "Sales Performance"}
+
+
+def _clean_excerpt(text: str, limit: int = 240) -> str:
+    """Strip email header scaffolding and HTML noise so fallback insights stay readable."""
+    if not text:
+        return ""
+    lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip()
+        and not re.match(r"^(Subject|From|To|Cc|Date|Attachments)\s*:", ln.strip(), re.IGNORECASE)
+        and "<!--[if" not in ln
+    ]
+    cleaned = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    return cleaned[:limit] + ("..." if len(cleaned) > limit else "")
+
+
+def _doc_matches_focus(categories_val: Any, text_blob: str, focus_categories: list[str]) -> bool:
+    """Strictly check whether a document, chunk, or email belongs to any active focus category."""
+    if not focus_categories:
+        return True
+    if isinstance(categories_val, str):
+        doc_cats = {c.strip().lower() for c in categories_val.split(",") if c.strip()}
+    else:
+        doc_cats = {str(c).strip().lower() for c in (categories_val or []) if str(c).strip()}
+    wanted_low = {c.strip().lower() for c in focus_categories if c.strip()}
+    if doc_cats & wanted_low:
+        return True
+    low = (text_blob or "").lower()
+    for cat in focus_categories:
+        for kw in _FOCUS_CATEGORY_KEYWORDS.get(cat, (cat.lower(),)):
+            if kw in low:
+                return True
+    return False
+
+
+def _infer_focus_categories(explicit_categories: list[str], meeting_context: str, user_query: str) -> list[str]:
+    clean_explicit = [c.strip() for c in (explicit_categories or []) if c and c.strip().lower() != "all"]
+    if clean_explicit:
+        return clean_explicit
+
+    # Infer narrow focus only when prompt/context targets specific topics rather than a full brief
+    raw_custom = (user_query or "").strip()
+    if not raw_custom or "monthly commercial, inventory & hcp" in raw_custom.lower() or "covering latest" in raw_custom.lower():
+        return []
+    q_low = raw_custom.lower()
+    if any(w in q_low for w in ("full brief", "all topics", "everything", "monthly performance", "comprehensive")):
+        return []
+    matched = [
+        cat
+        for cat, kws in _FOCUS_CATEGORY_KEYWORDS.items()
+        if any(kw in q_low for kw in kws)
+    ]
+    return matched
+
+
+def _detect_query_intent(
+    user_query: str,
+    region: str,
+    reporting_period: str,
+    meeting_context: str = "",
+    explicit_categories: list[str] | None = None,
+) -> dict[str, Any]:
     q_low = user_query.lower()
     detected_region = region
     if not detected_region or detected_region.lower() in {"unknown", ""}:
@@ -93,11 +167,18 @@ def _detect_query_intent(user_query: str, region: str, reporting_period: str) ->
     if m_iso and (not reporting_period or reporting_period in {"latest", "unknown"}):
         detected_period = m_iso.group(1).upper()
 
+    focus_cats = _infer_focus_categories(explicit_categories or [], meeting_context, user_query)
+
     quant_terms = ("value", "volume", "sales", "revenue", "inventory", "stock", "doh", "trend", "mom", "yoy", "change", "decline", "growth", "month", "performance", "brief", "prepare")
     qual_terms = ("why", "email", "hcp", "feedback", "risk", "opportunity", "discussion", "team", "market", "reason", "concern", "brief", "prepare", "report", "show me")
 
     needs_quant = any(t in q_low for t in quant_terms) or not q_low.strip()
     needs_qual = any(t in q_low for t in qual_terms) or not q_low.strip()
+    if focus_cats:
+        needs_quant = bool(set(focus_cats) & _QUANT_CATEGORIES) or any(
+            t in q_low for t in ("value", "volume", "sales", "revenue", "inventory", "doh", "table", "excel", "number")
+        )
+        needs_qual = True
     if not needs_quant and not needs_qual:
         needs_quant = True
         needs_qual = True
@@ -105,13 +186,14 @@ def _detect_query_intent(user_query: str, region: str, reporting_period: str) ->
     return {
         "region": detected_region or "China",
         "reporting_period": detected_period,
+        "focus_categories": focus_cats,
         "needs_quantitative": needs_quant,
         "needs_qualitative": needs_qual,
     }
 
 
 def understand_query_node(state: MeetingAgentState) -> dict[str, Any]:
-    """Identify target region, period, routing flags, and recall persistent memory."""
+    """Identify target region, period, focus topics, routing flags, and recall persistent memory."""
     user_query = state.get("user_query") or ""
     if not user_query and state.get("messages"):
         last = state["messages"][-1]
@@ -121,6 +203,8 @@ def understand_query_node(state: MeetingAgentState) -> dict[str, Any]:
         user_query=user_query,
         region=state.get("region", ""),
         reporting_period=state.get("reporting_period", ""),
+        meeting_context=state.get("meeting_context", ""),
+        explicit_categories=state.get("focus_categories") or [],
     )
     region = intent["region"]
 
@@ -142,6 +226,7 @@ def understand_query_node(state: MeetingAgentState) -> dict[str, Any]:
         "user_query": user_query,
         "region": region,
         "reporting_period": intent["reporting_period"],
+        "focus_categories": intent["focus_categories"],
         "needs_quantitative": intent["needs_quantitative"],
         "needs_qualitative": intent["needs_qualitative"],
         "recalled_memories": recalled,
@@ -164,10 +249,16 @@ def quant_analysis_node(state: MeetingAgentState) -> dict[str, Any]:
     """Deterministic Python/Pandas quantitative analysis node."""
     region = state.get("region", "")
     period = state.get("reporting_period", "")
+    focus_categories = state.get("focus_categories") or []
     SessionLocal = get_session_factory()
     db = SessionLocal()
     try:
-        res = analyze_region_tables(db=db, region=region, reporting_period=period)
+        res = analyze_region_tables(
+            db=db,
+            region=region,
+            reporting_period=period,
+            focus_categories=focus_categories or None,
+        )
     finally:
         db.close()
 
@@ -175,7 +266,7 @@ def quant_analysis_node(state: MeetingAgentState) -> dict[str, Any]:
     trace.append(
         {
             "tool": "run_pandas_analysis",
-            "args": {"region": region, "reporting_period": period},
+            "args": {"region": region, "reporting_period": period, "focus_categories": focus_categories},
             "result_summary": f"Analyzed {res.get('tables_analyzed', 0)} structured table(s).",
         }
     )
@@ -184,25 +275,31 @@ def quant_analysis_node(state: MeetingAgentState) -> dict[str, Any]:
 
 
 def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
-    """Retrieve qualitative evidence across emails/docs and optionally invoke LangGraph tools."""
+    """Retrieve qualitative evidence across emails/docs strictly respecting region & focus filters."""
     region = state.get("region", "")
     period = state.get("reporting_period", "")
     user_query = state.get("user_query", "")
+    focus_categories = state.get("focus_categories") or []
     mode = state.get("mode", "brief")
     trace = list(state.get("tool_trace") or [])
     citations = list(state.get("citations") or [])
 
-    # 1. Baseline hybrid retrieval (always runs fast & deterministically)
+    # 1. Baseline hybrid retrieval strictly honoring region & focus_categories filters
     store = get_vector_store()
     where = {"region": region} if region and region.lower() not in {"all", "unknown", ""} else None
-    search_q = user_query or f"{region} {period} sales volume inventory HCP feedback risks opportunities"
-    chunks = store.query(query_text=search_q, top_k=10, where=where)
-    if not chunks and where is not None:
-        chunks = store.query(query_text=search_q, top_k=10)
+    focus_text = " ".join(focus_categories) if focus_categories else "sales volume inventory HCP feedback risks opportunities"
+    search_q = f"{region} {focus_text} {user_query}".strip()
+    chunks = store.query(query_text=search_q, top_k=24 if focus_categories else 12, where=where)
 
     qual_findings: list[dict[str, Any]] = []
     seen_chunks = set()
     for c in chunks:
+        if focus_categories and not _doc_matches_focus(
+            c.metadata.get("categories"),
+            f"{c.metadata.get('filename', '')}\n{c.metadata.get('location_label', '')}\n{c.text}",
+            focus_categories,
+        ):
+            continue
         key = (c.metadata.get("document_id"), c.metadata.get("location_label"))
         if key in seen_chunks:
             continue
@@ -215,6 +312,7 @@ def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
                 "location_label": c.metadata.get("location_label"),
                 "region": c.metadata.get("region"),
                 "reporting_period": c.metadata.get("reporting_period"),
+                "categories": c.metadata.get("categories", ""),
                 "text": c.text[:1200],
             }
         )
@@ -229,7 +327,7 @@ def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
             }
         )
 
-    # Fetch recent email threads + Graph-RAG connected latest docs for the region
+    # Fetch recent email threads + Graph-RAG connected latest docs strictly matching region & focus_categories
     SessionLocal = get_session_factory()
     db = SessionLocal()
     email_threads: list[dict[str, Any]] = []
@@ -237,17 +335,28 @@ def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
     try:
         graph_summary = traverse_graph(db=db, query_or_region=region or search_q, hops=2)
         for ld in graph_summary.get("latest_documents", []):
-            if ld.get("document_id"):
-                citations.append(
-                    {
-                        "document_id": ld["document_id"],
-                        "filename": ld.get("filename") or "Document",
-                        "location_label": f"Knowledge Graph (v{ld.get('version_number', 1)})",
-                        "source_type": "attachment",
-                        "reporting_period": ld.get("reporting_period", "unknown"),
-                        "region": ld.get("region", region),
-                    }
-                )
+            did = ld.get("document_id")
+            if not did:
+                continue
+            if focus_categories:
+                doc_obj = db.query(Document).filter(Document.id == did).first()
+                if doc_obj and not _doc_matches_focus(
+                    doc_obj.categories,
+                    f"{doc_obj.filename}\n{doc_obj.extracted_text[:800]}",
+                    focus_categories,
+                ):
+                    continue
+            citations.append(
+                {
+                    "document_id": did,
+                    "filename": ld.get("filename") or "Document",
+                    "location_label": f"Knowledge Graph (v{ld.get('version_number', 1)})",
+                    "source_type": "attachment",
+                    "reporting_period": ld.get("reporting_period", "unknown"),
+                    "region": ld.get("region", region),
+                }
+            )
+
         eq = db.query(EmailMetadata, Document).join(Document, EmailMetadata.document_id == Document.id)
         if region and region.lower() not in {"all", "unknown", ""}:
             eq = eq.filter(
@@ -255,8 +364,14 @@ def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
                 | (EmailMetadata.subject.ilike(f"%{region}%"))
                 | (EmailMetadata.body_text.ilike(f"%{region}%"))
             )
-        rows = eq.order_by(EmailMetadata.sent_at.desc().nullslast()).limit(12).all()
+        rows = eq.order_by(EmailMetadata.sent_at.desc().nullslast()).limit(45 if focus_categories else 12).all()
         for em, doc in rows:
+            if focus_categories and not _doc_matches_focus(
+                doc.categories,
+                f"{em.subject}\n{em.body_text}",
+                focus_categories,
+            ):
+                continue
             email_threads.append(
                 {
                     "document_id": doc.id,
@@ -264,6 +379,7 @@ def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
                     "subject": em.subject,
                     "sender": em.sender,
                     "sent_at": em.sent_at.isoformat() if em.sent_at else "unknown",
+                    "categories": doc.categories or [],
                     "body_excerpt": (em.body_text or "")[:900],
                 }
             )
@@ -277,6 +393,8 @@ def qual_and_tool_agent_node(state: MeetingAgentState) -> dict[str, Any]:
                     "region": doc.region,
                 }
             )
+            if len(email_threads) >= 12:
+                break
     finally:
         db.close()
 
@@ -433,37 +551,33 @@ def correlate_and_verify_node(state: MeetingAgentState) -> dict[str, Any]:
         warnings.append("No matching source documents were found in the repository for this query.")
 
     correlated_insights: list[dict[str, Any]] = []
-    # Build verified fact observations from Pandas highlights
-    for hl in quant.get("highlights", [])[:6]:
-        correlated_insights.append(
-            {
-                "epistemic_type": "VERIFIED_FACT",
-                "observation": hl,
-                "supporting_sources": [c["filename"] for c in verified_citations[:3]],
-            }
-        )
+    focus_categories = state.get("focus_categories") or []
 
-    # Cross-document LLM synthesis if configured
+    # Cross-document LLM synthesis if configured (with JSON mode for reliability)
     if is_llm_configured() and (quant.get("highlights") or qual or emails):
         try:
-            llm = get_chat_model(temperature=0.1)
+            llm = get_chat_model(temperature=0.1, json_mode=True)
             sys_prompt = (
-                "You are a Cross-Document Business Intelligence Analyst. "
-                "Connect quantitative facts (Excel/CSV) with qualitative reports (PDF/PPTX) and email discussions. "
+                "You are a senior Cross-Document Business Intelligence Analyst preparing a regional leadership brief.\n"
+                "Synthesize WHAT changed, WHY it happened (drivers/root causes from emails/reports), and SO WHAT (commercial implication or action).\n"
                 "CRITICAL RULES:\n"
-                "1. Never invent or alter numerical values.\n"
-                "2. Never present correlation as confirmed causation.\n"
-                "3. Tag every observation with epistemic_type in ['VERIFIED_FACT', 'SOURCE_REPORTED_EXPLANATION', 'AI_INTERPRETATION'].\n"
-                "Return JSON: {\"insights\": [{\"epistemic_type\": ..., \"observation\": ..., \"supporting_sources\": [...]}]}"
+                "1. NEVER output bare numbers alone — every observation MUST be a clear, meaningful business insight with supporting numbers woven into context.\n"
+                "2. Never invent or alter numerical values, and never present correlation as confirmed causation.\n"
+                "3. Respect the requested focus categories strictly; ignore off-topic personal emails (promotions, security alerts, tickets).\n"
+                "4. Tag every observation with epistemic_type in ['VERIFIED_FACT', 'SOURCE_REPORTED_EXPLANATION', 'AI_INTERPRETATION'].\n"
+                "Return STRICT JSON: {\"insights\": [{\"epistemic_type\": ..., \"observation\": ..., \"supporting_sources\": [...]}]}"
             )
             evidence_payload = {
+                "region": state.get("region"),
+                "focus_categories": focus_categories,
                 "quant_highlights": quant.get("highlights", []),
-                "qual_snippets": [{"file": q["filename"], "loc": q["location_label"], "text": q["text"][:500]} for q in qual[:6]],
-                "emails": [{"subject": e["subject"], "sender": e["sender"], "excerpt": e["body_excerpt"][:400]} for e in emails[:6]],
+                "qual_snippets": [{"file": q["filename"], "loc": q["location_label"], "text": _clean_excerpt(q["text"], 450)} for q in qual[:6]],
+                "emails": [{"subject": e["subject"], "sender": e["sender"], "excerpt": _clean_excerpt(e["body_excerpt"], 400)} for e in emails[:6]],
             }
             resp = invoke_with_retry(
                 llm,
                 [SystemMessage(content=sys_prompt), HumanMessage(content=json.dumps(evidence_payload, ensure_ascii=False))],
+                json_mode=True,
             )
             parsed = _extract_json_block(extract_response_text(resp))
             if parsed and isinstance(parsed.get("insights"), list):
@@ -471,15 +585,25 @@ def correlate_and_verify_node(state: MeetingAgentState) -> dict[str, Any]:
         except Exception as exc:
             logger.warning("Cross-document LLM correlation fallback used: %s", exc)
 
-    if not correlated_insights and (qual or emails):
-        for e in emails[:3]:
+    if not correlated_insights:
+        for hl in quant.get("highlights", [])[:4]:
             correlated_insights.append(
                 {
-                    "epistemic_type": "SOURCE_REPORTED_EXPLANATION",
-                    "observation": f"Email '{e['subject']}' from {e['sender']}: {e['body_excerpt'][:220]}",
-                    "supporting_sources": [e["subject"]],
+                    "epistemic_type": "VERIFIED_FACT",
+                    "observation": hl,
+                    "supporting_sources": [c["filename"] for c in verified_citations[:3]],
                 }
             )
+        for e in emails[:3]:
+            snippet = _clean_excerpt(e["body_excerpt"], 220)
+            if snippet:
+                correlated_insights.append(
+                    {
+                        "epistemic_type": "SOURCE_REPORTED_EXPLANATION",
+                        "observation": f"From '{e['subject']}' ({e['sender']}): {snippet}",
+                        "supporting_sources": [e["subject"]],
+                    }
+                )
 
     return {
         "citations": verified_citations,
@@ -497,6 +621,7 @@ def generate_brief_node(state: MeetingAgentState) -> dict[str, Any]:
     region = state.get("region", "China")
     period = state.get("reporting_period", "latest")
     context = state.get("meeting_context", "")
+    focus_categories = state.get("focus_categories") or []
     quant = state.get("quant_findings") or {}
     qual = state.get("qual_findings") or []
     emails = state.get("email_threads") or []
@@ -508,65 +633,122 @@ def generate_brief_node(state: MeetingAgentState) -> dict[str, Any]:
 
     if is_llm_configured() and citations:
         try:
-            llm = get_chat_model(temperature=0.15)
+            llm = get_chat_model(temperature=0.15, json_mode=True)
+            focus_rule = (
+                f"STRICT FOCUS FILTER ACTIVE: User requested ONLY these topics: {focus_categories}. "
+                "Keep all relevant insights focused strictly on these topics, and for unrelated sections state "
+                "'Filtered out under active topic focus.' unless supporting evidence directly overlaps."
+                if focus_categories
+                else "Cover all sections supported by evidence."
+            )
             sys_prompt = (
-                "Generate an executive, evidence-backed Meeting Preparation Brief as STRICT JSON.\n"
+                "Generate an executive, decision-ready Meeting Preparation Brief as STRICT JSON.\n"
                 f"Required top-level JSON object key: \"sections\", containing ALL 13 keys exactly:\n{json.dumps(BRIEF_SECTIONS)}\n"
-                "Each section value must be an object with:\n"
-                "- \"summary\": concise, number-backed narrative (explicitly state 'No supporting data available in current documents.' if absent — never invent).\n"
-                "- \"key_points\": list of bullet strings with exact numbers/periods/comparisons where available.\n"
-                "- \"sources\": list of source filenames or email subjects used.\n"
-                "Distinguish clearly between Verified Facts, Source-Reported Explanations, and AI Interpretations."
+                f"{focus_rule}\n"
+                "CRITICAL INSIGHT QUALITY RULES:\n"
+                "- Do NOT just dump raw numbers or email headers ('Subject:/From:/Date:').\n"
+                "- Every section must explain *why metrics moved*, *commercial impact*, *field/HCP signals*, and *recommended decisions* with exact numbers woven in as supporting evidence.\n"
+                "- Distinguish Verified Facts vs Source-Reported Explanations vs AI Interpretations.\n"
+                "- Ignore unrelated non-business emails (promotions, security notices, tickets) if any appear.\n"
+                "Each section object must have:\n"
+                "- \"summary\": 2-4 sentences of clear executive narrative insight (or 'No supporting data available in current documents.' if absent).\n"
+                "- \"key_points\": 2-5 actionable bullet insights (never bare numbers alone).\n"
+                "- \"sources\": list of source filenames or email subjects used."
             )
             payload = {
                 "region": region,
                 "reporting_period": period,
                 "meeting_context": context,
+                "focus_categories": focus_categories,
                 "recalled_memories": memories,
                 "quantitative_analysis": quant,
                 "correlated_insights": insights,
                 "qualitative_excerpts": [
-                    {"filename": q["filename"], "location": q["location_label"], "text": q["text"][:600]}
+                    {"filename": q["filename"], "location": q["location_label"], "text": _clean_excerpt(q["text"], 550)}
                     for q in qual[:8]
                 ],
                 "email_discussions": [
-                    {"subject": e["subject"], "sender": e["sender"], "date": e["sent_at"], "excerpt": e["body_excerpt"][:500]}
+                    {"subject": e["subject"], "sender": e["sender"], "date": e["sent_at"], "excerpt": _clean_excerpt(e["body_excerpt"], 500)}
                     for e in emails[:8]
                 ],
             }
             resp = invoke_with_retry(
                 llm,
                 [SystemMessage(content=sys_prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))],
+                json_mode=True,
             )
             parsed = _extract_json_block(extract_response_text(resp))
             if parsed and isinstance(parsed.get("sections"), dict):
                 sections_dict = parsed["sections"]
         except Exception as exc:
-            logger.warning("LLM brief generation failed; building deterministic brief: %s", exc)
+            logger.warning("LLM brief generation failed; building structured fallback brief: %s", exc)
 
-    # Deterministic fallback / gap-filler ensuring all 13 sections always exist
+    # Structured section-matched fallback (no generic repeated blocks or raw headers)
     if not sections_dict:
         hl = quant.get("highlights") or []
-        email_bullets = [f"{e['subject']} ({e['sender']}): {e['body_excerpt'][:180]}" for e in emails[:4]]
-        doc_bullets = [f"{q['filename']} [{q['location_label']}]: {q['text'][:180]}" for q in qual[:4]]
         src_names = list(dict.fromkeys(c["filename"] for c in citations))[:8]
+        all_clean_items: list[tuple[str, str]] = []
+        for e in emails:
+            txt = _clean_excerpt(e["body_excerpt"], 220)
+            if txt:
+                all_clean_items.append((e["subject"], f"{e['subject']}: {txt}"))
+        for q in qual:
+            txt = _clean_excerpt(q["text"], 220)
+            if txt:
+                all_clean_items.append((q["filename"], f"{q['filename']}: {txt}"))
+
+        def _pick_by_kw(kws: tuple[str, ...], limit: int = 3) -> list[str]:
+            picked = [line for _, line in all_clean_items if any(k in line.lower() for k in kws)]
+            return list(dict.fromkeys(picked))[:limit]
+
+        section_kw_map: dict[str, tuple[str, ...]] = {
+            "HCP Insights": ("hcp", "physician", "doctor", "kol", "medical", "hospital", "formulary", "speaker", "cme"),
+            "Regional Team Feedback": ("feedback", "field", "regional", "shanghai", "beijing", "distributor", "team"),
+            "Important Business Developments": ("launch", "tender", "vbp", "expansion", "pricing", "action plan", "tier-2"),
+            "Risks and Opportunities": ("risk", "concern", "delay", "shortage", "pressure", "opportunit", "upside", "compliance"),
+            "Value Performance": ("sales value", "revenue", "asp", "cny", "usd", "margin"),
+            "Volume Performance": ("volume", "units", "packs", "sell-in", "sell-out"),
+            "Inventory Position": ("inventory", "stock", "doh", "days on hand", "destocking"),
+        }
+
         for sec in BRIEF_SECTIONS:
-            if sec == "Executive Summary":
-                summary = (
-                    f"Meeting brief for {region} (period: {period}). "
-                    + (f"Analyzed {quant.get('tables_analyzed', 0)} structured tables and {len(citations)} source references." if citations else "No supporting documents found.")
+            if focus_categories and sec not in {"Executive Summary", "Key Talking Points", "Suggested Questions for the Meeting"}:
+                sec_cat_match = any(
+                    fc.lower() in sec.lower()
+                    or (fc == "Inventory" and "Inventory" in sec)
+                    or (fc == "Sales Performance" and ("Value" in sec or "Volume" in sec or "Trends" in sec))
+                    or (fc == "Market Updates" and "Developments" in sec)
+                    or (fc in {"Business Risks", "Opportunities"} and "Risks" in sec)
+                    for fc in focus_categories
                 )
-                bullets = hl[:4] or doc_bullets[:3]
+                if not sec_cat_match:
+                    sections_dict[sec] = {
+                        "summary": f"Filtered out under active focus: {', '.join(focus_categories)}.",
+                        "key_points": [],
+                        "sources": [],
+                    }
+                    continue
+
+            if sec == "Executive Summary":
+                top_insights = [i.get("observation", "") for i in insights[:3] if i.get("observation")]
+                summary = (
+                    f"Executive brief for {region} ({period})"
+                    + (f" focused on {', '.join(focus_categories)}" if focus_categories else "")
+                    + f": evaluated {quant.get('tables_analyzed', 0)} structured table(s) and {len(citations)} verified source reference(s)."
+                )
+                bullets = top_insights or hl[:3] or [line for _, line in all_clean_items[:3]]
             elif sec in {"Value Performance", "Volume Performance", "Inventory Position", "Historical Trends"}:
-                summary = "Quantitative metrics extracted deterministically via Pandas." if hl else "No quantitative tables available for this section."
-                bullets = hl
+                matched_hl = [h for h in hl if any(k in h.lower() for k in section_kw_map.get(sec, ()))] or hl
+                bullets = matched_hl[:4] or _pick_by_kw(section_kw_map.get(sec, ()))
+                summary = bullets[0] if bullets else "No supporting quantitative tables available for this section."
             elif sec == "Important Email Discussions":
-                summary = f"Found {len(emails)} relevant email message(s)." if emails else "No email conversations found for this region."
-                bullets = email_bullets
+                bullets = [f"{e['subject']} ({e['sender']}): {_clean_excerpt(e['body_excerpt'], 180)}" for e in emails[:4]]
+                summary = f"Summarized {len(emails)} matching email thread(s) for {region}." if emails else "No matching email discussions found."
             else:
-                summary = "Synthesized from uploaded reports and emails." if doc_bullets else "No supporting data available in current documents."
-                bullets = doc_bullets[:3]
-            sections_dict[sec] = {"summary": summary, "key_points": bullets, "sources": src_names}
+                kws = section_kw_map.get(sec, ())
+                bullets = _pick_by_kw(kws) if kws else [i.get("observation", "") for i in insights[:3] if i.get("observation")]
+                summary = bullets[0] if bullets else "No supporting details found for this section in current filtered documents."
+            sections_dict[sec] = {"summary": summary, "key_points": bullets, "sources": src_names if bullets else []}
     else:
         for sec in BRIEF_SECTIONS:
             if sec not in sections_dict:

@@ -62,10 +62,44 @@ class TableSummary:
     data_quality_notes: list[str] = field(default_factory=list)
 
 
+_CATEGORY_TABLE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "HCP Insights": ("hcp", "physician", "doctor", "kol", "medical", "hospital", "clinic", "prescrib", "speaker", "cme"),
+    "Inventory": ("inventory", "stock", "doh", "days_on_hand", "days on hand", "cover"),
+    "Value": ("value", "revenue", "net_sales", "sales value", "gmv", "asp", "margin"),
+    "Volume": ("volume", "units", "packs", "cases", "qty", "quantity", "shipments"),
+    "Sales Performance": ("sales", "revenue", "target", "attainment", "value", "volume"),
+    "Market Updates": ("market", "share", "competitor", "vbp", "tender", "price"),
+    "Regional Feedback": ("feedback", "region", "city", "province", "distributor", "team"),
+    "Business Risks": ("risk", "shortage", "delay", "overstock", "stockout", "doh"),
+    "Opportunities": ("opportunity", "upside", "launch", "growth", "tier-2", "tier 2"),
+}
+
+
+def _table_matches_categories(tbl: ExtractedTable, doc: Document, focus_categories: list[str]) -> bool:
+    doc_cats = {str(c).strip().lower() for c in (doc.categories or [])}
+    wanted_low = {c.strip().lower() for c in focus_categories if c.strip()}
+    if doc_cats & wanted_low:
+        return True
+    blob = " ".join(
+        [
+            doc.filename or "",
+            tbl.table_name or "",
+            tbl.location_label or "",
+            " ".join(str(col) for col in (tbl.columns_json or [])),
+        ]
+    ).lower()
+    for cat in focus_categories:
+        for kw in _CATEGORY_TABLE_KEYWORDS.get(cat, (cat.lower(),)):
+            if kw in blob:
+                return True
+    return False
+
+
 def analyze_region_tables(
     db: Session,
     region: str = "",
     reporting_period: str = "",
+    focus_categories: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Pandas quantitative analysis across latest (non-superseded) extracted tables."""
     q = (
@@ -85,10 +119,12 @@ def analyze_region_tables(
         )
 
     records = q.order_by(Document.created_at.desc()).all()
+    if focus_categories:
+        records = [(tbl, doc) for tbl, doc in records if _table_matches_categories(tbl, doc, focus_categories)]
     if not records:
         return {
             "tables_analyzed": 0,
-            "summary": "No structured tables found for the requested region/period.",
+            "summary": "No structured tables found matching the selected region, period, and focus topics.",
             "table_summaries": [],
             "citations": [],
         }
@@ -168,10 +204,11 @@ def analyze_region_tables(
                         }
                         period_comparisons.append(comp)
                         pct_str = f"{comp['pct_change']:+.2f}%" if comp["pct_change"] is not None else "N/A"
+                        direction = "increased" if diff > 0 else "declined" if diff < 0 else "remained flat"
+                        unit_label = f" {tbl.currency}" if tbl.currency else (f" {tbl.units}" if tbl.units else "")
                         aggregated_highlights.append(
-                            f"{doc.filename} ({tbl.location_label}): {ncol} moved from {comp['previous_value']} "
-                            f"({prev_p}) to {comp['current_value']} ({curr_p}) [{pct_str}, "
-                            f"currency={tbl.currency or 'N/A'}, units={tbl.units or 'N/A'}]"
+                            f"{ncol} {direction} by {pct_str} from {comp['previous_value']:,.2f}{unit_label} ({prev_p}) "
+                            f"to {comp['current_value']:,.2f}{unit_label} ({curr_p}) [Source: {doc.filename} · {tbl.location_label}]."
                         )
                         if pct is not None and abs(pct) >= 15.0:
                             anomalies.append(

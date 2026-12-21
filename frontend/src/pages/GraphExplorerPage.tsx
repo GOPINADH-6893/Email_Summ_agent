@@ -6,17 +6,21 @@ import { DocumentPreviewDrawer } from "../components/DocumentPreviewDrawer";
 const LAYER_ORDER = ["Person", "Email", "Thread", "Document", "Entity"];
 
 export function GraphExplorerPage() {
-  const [region, setRegion] = useState("China");
+  const [region, setRegion] = useState("All");
   const [graph, setGraph] = useState<GraphSubgraph | null>(null);
   const [selectedNode, setSelectedNode] = useState<GraphNodeItem | null>(null);
   const [previewDoc, setPreviewDoc] = useState<DocumentDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
 
   const loadGraph = async () => {
     setLoading(true);
+    setErr(null);
     try {
       const data = await api.getGraph(region === "All" ? "" : region);
       setGraph(data);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to load knowledge graph");
     } finally {
       setLoading(false);
     }
@@ -28,9 +32,12 @@ export function GraphExplorerPage() {
 
   const handleRebuild = async () => {
     setLoading(true);
+    setErr(null);
     try {
       await api.rebuildGraph();
       await loadGraph();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to rebuild knowledge graph");
     } finally {
       setLoading(false);
     }
@@ -132,6 +139,12 @@ export function GraphExplorerPage() {
         </div>
       </div>
 
+      {err && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
+          {err}
+        </div>
+      )}
+
       {graph && (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-xs">
@@ -174,9 +187,29 @@ export function GraphExplorerPage() {
           </div>
 
           {!graph || graph.nodes.length === 0 ? (
-            <div className="flex h-80 flex-col items-center justify-center text-xs text-slate-500">
-              <GitFork className="mb-2 h-8 w-8 text-slate-300" />
-              No graph data yet for {region}. Connect Gmail or load the sample pack from Dashboard.
+            <div className="flex h-80 flex-col items-center justify-center gap-3 text-xs text-slate-500">
+              <GitFork className="h-8 w-8 text-slate-300" />
+              <p>
+                No graph nodes found{region !== "All" ? ` for ${region}` : ""}. Click{" "}
+                <strong>Rebuild &amp; Resolve Versions</strong> to build relationships from stored emails &amp; attachments.
+              </p>
+              <div className="flex items-center gap-2">
+                {region !== "All" && (
+                  <button
+                    onClick={() => setRegion("All")}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Show All Regions
+                  </button>
+                )}
+                <button
+                  onClick={handleRebuild}
+                  disabled={loading}
+                  className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  Rebuild Knowledge Graph Now
+                </button>
+              </div>
             </div>
           ) : (
             <div className="overflow-auto rounded-lg border border-slate-100 bg-slate-50/50">

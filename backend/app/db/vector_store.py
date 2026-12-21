@@ -30,6 +30,7 @@ class VectorStore(Protocol):
         where: dict[str, Any] | None = None,
     ) -> list[VectorChunk]: ...
     def delete_by_document_id(self, document_id: str) -> None: ...
+    def clear_all(self) -> None: ...
 
 
 class DeterministicHashEmbedding:
@@ -133,6 +134,14 @@ class ChromaVectorStore:
 
     def delete_by_document_id(self, document_id: str) -> None:
         self._collection.delete(where={"document_id": document_id})
+
+    def clear_all(self) -> None:
+        name = self._collection.name
+        self._client.delete_collection(name=name)
+        self._collection = self._client.get_or_create_collection(
+            name=name,
+            metadata={"hnsw:space": "cosine"},
+        )
 
 
 def _sanitize_metadata(meta: dict[str, Any]) -> dict[str, Any]:
@@ -252,9 +261,6 @@ class PgVectorStore:
                 cur.execute(sql, params)
                 rows = cur.fetchall()
 
-        if not rows and where:
-            return self.query(query_text=query_text, top_k=top_k, where=None)
-
         return [
             VectorChunk(
                 chunk_id=r[0],
@@ -269,6 +275,11 @@ class PgVectorStore:
         with self._psycopg.connect(self._conninfo, autocommit=True) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM document_chunks WHERE document_id = %s", (document_id,))
+
+    def clear_all(self) -> None:
+        with self._psycopg.connect(self._conninfo, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute("TRUNCATE TABLE document_chunks")
 
     def indexed_document_ids(self) -> set[str]:
         with self._psycopg.connect(self._conninfo) as conn:

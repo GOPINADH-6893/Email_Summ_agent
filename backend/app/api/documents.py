@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.db.models import Document, EmailMetadata, ExtractedTable, GraphEdge, GraphNode, MeetingBrief
+from app.core.config import get_settings
+from app.db.models import (
+    AgentMemory,
+    Document,
+    EmailMetadata,
+    ExtractedTable,
+    GraphEdge,
+    GraphNode,
+    MailAccount,
+    MeetingBrief,
+    SyncJob,
+)
 from app.db.session import get_db
 from app.db.vector_store import get_vector_store
 from app.services.ingestion_service import ingest_bytes
@@ -69,6 +81,49 @@ def clear_sample_data(db: Session = Depends(get_db)):
         db.query(MeetingBrief).delete()
         db.commit()
     return {"cleared": count}
+
+
+@router.post("/clear")
+@router.delete("/clear")
+def clear_all_stored_data(db: Session = Depends(get_db)):
+    """Wipe all stored emails, documents, tables, graph nodes/edges, briefs, memories, and vectors,
+    and reset mail sync cursors so the next Sync pulls everything cleanly while keeping OAuth connected."""
+    deleted_docs = db.query(Document).count()
+
+    db.query(GraphEdge).delete()
+    db.query(GraphNode).delete()
+    db.query(EmailMetadata).delete()
+    db.query(ExtractedTable).delete()
+    db.query(MeetingBrief).delete()
+    db.query(AgentMemory).delete()
+    db.query(SyncJob).delete()
+    db.query(Document).update({Document.parent_email_id: None, Document.superseded_by_doc_id: None})
+    db.query(Document).delete()
+
+    # Keep connected Gmail OAuth tokens, but clear sync cursor so next Sync performs a fresh pull
+    for acc in db.query(MailAccount).all():
+        acc.sync_cursor = None
+        acc.last_synced_at = None
+
+    db.commit()
+
+    try:
+        get_vector_store().clear_all()
+    except Exception:
+        pass
+
+    raw_dir = Path(get_settings().raw_files_dir)
+    if raw_dir.exists():
+        for child in raw_dir.iterdir():
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    return {"cleared_documents": deleted_docs, "sync_cursors_reset": True}
 
 
 @router.get("")

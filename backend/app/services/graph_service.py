@@ -505,21 +505,32 @@ def get_subgraph_for_ui(db: Session, region: str = "", limit: int = 160) -> dict
 
     selected_nodes: set[str] = set()
     if region and region.lower() not in {"all", ""}:
-        seed_id = f"entity:region:{region}"
-        if seed_id in G:
-            selected_nodes.add(seed_id)
+        reg_low = region.lower()
         for nid, attrs in G.nodes(data=True):
-            if str(attrs.get("region", "")).lower() == region.lower():
+            if nid.lower() == f"entity:region:{reg_low}" or str(attrs.get("region", "")).lower() == reg_low:
                 selected_nodes.add(nid)
         # Expand 1 hop around selected nodes to include senders, threads, and superseded links
         undirected = G.to_undirected()
         for n in list(selected_nodes):
             if n in undirected:
                 selected_nodes.update(undirected.neighbors(n))
+        ordered_nodes = sorted(
+            selected_nodes,
+            key=lambda n: (
+                0 if G.nodes[n].get("node_type") in {"Document", "Email"} else 1,
+                -G.degree(n),
+            ),
+        )[:limit]
     else:
-        selected_nodes = set(list(G.nodes())[:limit])
+        ordered_nodes = sorted(
+            G.nodes(),
+            key=lambda n: (
+                0 if G.nodes[n].get("node_type") in {"Document", "Email"} else 1,
+                -G.degree(n),
+            ),
+        )[:limit]
 
-    sub = G.subgraph(list(selected_nodes)[:limit])
+    sub = G.subgraph(ordered_nodes)
     nodes_out = []
     superseded_count = 0
     for nid, attrs in sub.nodes(data=True):

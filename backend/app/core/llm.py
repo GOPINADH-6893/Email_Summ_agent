@@ -10,7 +10,13 @@ from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-_GEMINI_FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+_GEMINI_FALLBACK_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+]
 _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
@@ -22,17 +28,21 @@ def is_llm_configured() -> bool:
     return has_gemini or has_nim
 
 
-def _build_gemini_chat(temperature: float, model_name: str | None = None) -> BaseChatModel:
+def _build_gemini_chat(temperature: float, model_name: str | None = None, json_mode: bool = False) -> BaseChatModel:
     from langchain_google_genai import ChatGoogleGenerativeAI
 
     settings = get_settings()
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY is not configured in .env")
+    extra_kwargs: dict[str, Any] = {}
+    if json_mode:
+        extra_kwargs["model_kwargs"] = {"response_mime_type": "application/json"}
     return ChatGoogleGenerativeAI(
         model=model_name or settings.gemini_model,
         google_api_key=settings.gemini_api_key,
         temperature=temperature,
         max_retries=0,
+        **extra_kwargs,
     )
 
 
@@ -49,7 +59,7 @@ def _build_nim_chat(temperature: float) -> BaseChatModel:
     )
 
 
-def get_chat_model(temperature: float = 0.1) -> BaseChatModel:
+def get_chat_model(temperature: float = 0.1, json_mode: bool = False) -> BaseChatModel:
     """Return configured primary LangChain chat model (respecting active cooldowns)."""
     settings = get_settings()
     if settings.llm_provider.lower() == "nim":
@@ -59,13 +69,13 @@ def get_chat_model(temperature: float = 0.1) -> BaseChatModel:
     candidates = [settings.gemini_model] + [m for m in _GEMINI_FALLBACK_MODELS if m != settings.gemini_model]
     for m in candidates:
         if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now:
-            return _build_gemini_chat(temperature, model_name=m)
+            return _build_gemini_chat(temperature, model_name=m, json_mode=json_mode)
     if settings.nvidia_api_key and not settings.nvidia_api_key.startswith("your_"):
         return _build_nim_chat(temperature)
-    return _build_gemini_chat(temperature)
+    return _build_gemini_chat(temperature, json_mode=json_mode)
 
 
-def _candidate_chat_models(temperature: float) -> list[tuple[str, BaseChatModel]]:
+def _candidate_chat_models(temperature: float, json_mode: bool = False) -> list[tuple[str, BaseChatModel]]:
     settings = get_settings()
     now = time.time()
     out: list[tuple[str, BaseChatModel]] = []
@@ -75,14 +85,14 @@ def _candidate_chat_models(temperature: float) -> list[tuple[str, BaseChatModel]
         if settings.gemini_api_key:
             for m in _GEMINI_FALLBACK_MODELS:
                 if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now:
-                    out.append((m, _build_gemini_chat(temperature, model_name=m)))
+                    out.append((m, _build_gemini_chat(temperature, model_name=m, json_mode=json_mode)))
         return out
 
     if settings.gemini_api_key and not settings.gemini_api_key.startswith("your_"):
         models = [settings.gemini_model] + [m for m in _GEMINI_FALLBACK_MODELS if m != settings.gemini_model]
         for m in models:
             if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now:
-                out.append((m, _build_gemini_chat(temperature, model_name=m)))
+                out.append((m, _build_gemini_chat(temperature, model_name=m, json_mode=json_mode)))
     if settings.nvidia_api_key and not settings.nvidia_api_key.startswith("your_"):
         out.append((settings.nim_model, _build_nim_chat(temperature)))
     return out
@@ -113,9 +123,14 @@ def get_embeddings_model() -> Embeddings:
     )
 
 
-def invoke_with_retry(llm: Any, messages: Any, tools: list[Any] | None = None, temperature: float = 0.1) -> Any:
+def invoke_with_retry(
+    llm: Any,
+    messages: Any,
+    tools: list[Any] | None = None,
+    temperature: float = 0.1,
+    json_mode: bool = False,
+) -> Any:
     """Invoke LLM with fast circuit-breaker rotation across Gemini Flash models and NVIDIA NIM."""
-    # First try the passed-in bound llm if its model is not cooled down
     model_name = getattr(llm, "model", None) or getattr(getattr(llm, "bound", None), "model", None) or ""
     model_key = str(model_name).replace("models/", "")
     now = time.time()
@@ -127,10 +142,12 @@ def invoke_with_retry(llm: Any, messages: Any, tools: list[Any] | None = None, t
         except Exception as exc:
             last_exc = exc
             if model_key:
-                _MODEL_COOLDOWN_UNTIL[model_key] = time.time() + 600
+                _MODEL_COOLDOWN_UNTIL[model_key] = time.time() + 60
             logger.warning("Model '%s' failed (%s); rotating to fallback.", model_key or "primary", str(exc)[:180])
+            if "429" in str(exc) or "resource_exhausted" in str(exc).lower() or "quota" in str(exc).lower():
+                time.sleep(1.5)
 
-    for cname, candidate in _candidate_chat_models(temperature=temperature):
+    for cname, candidate in _candidate_chat_models(temperature=temperature, json_mode=json_mode):
         if cname == model_key:
             continue
         try:
@@ -138,7 +155,7 @@ def invoke_with_retry(llm: Any, messages: Any, tools: list[Any] | None = None, t
             return target.invoke(messages)
         except Exception as exc:
             last_exc = exc
-            _MODEL_COOLDOWN_UNTIL[cname] = time.time() + 600
+            _MODEL_COOLDOWN_UNTIL[cname] = time.time() + 60
             logger.warning("Fallback model '%s' failed (%s); trying next.", cname, str(exc)[:180])
 
     if last_exc:

@@ -18,7 +18,7 @@ export function DocumentsPage({ onDataChanged }: Props) {
   const [sourceFilter, setSourceFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [syncQuery, setSyncQuery] = useState("");
-  const [maxMessages, setMaxMessages] = useState(500);
+  const [maxMessages, setMaxMessages] = useState(100);
   const [fullResync, setFullResync] = useState(true);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -105,13 +105,46 @@ export function DocumentsPage({ onDataChanged }: Props) {
     onDataChanged();
   };
 
+  const handleClearAll = async () => {
+    if (
+      !window.confirm(
+        "Clear all stored emails, attachments, tables, knowledge graph, and briefs? Your Gmail connection will stay linked so you can run a fresh Sync right away."
+      )
+    ) {
+      return;
+    }
+    setErrMsg(null);
+    setBusyMsg("Clearing all stored emails, documents, tables, and graph data...");
+    try {
+      const res = await api.clearAllData();
+      setSelectedDoc(null);
+      await loadAll();
+      onDataChanged();
+      setBusyMsg(
+        `Cleared ${res.cleared_documents} stored document(s) and reset sync history. Click "Sync Mailbox Now" to load fresh emails.`
+      );
+    } catch (e) {
+      setBusyMsg(null);
+      setErrMsg(e instanceof Error ? e.message : "Failed to clear stored data");
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">Mail Sync & Ingested Knowledge</h1>
-        <p className="text-sm text-slate-500">
-          Connect your mailbox to automatically discover, ingest, and version-resolve emails and their attachments.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">Mail Sync & Ingested Knowledge</h1>
+          <p className="text-sm text-slate-500">
+            Connect your mailbox to automatically discover, ingest, and version-resolve emails and their attachments.
+          </p>
+        </div>
+        <button
+          onClick={handleClearAll}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Clear All Mails & Reset
+        </button>
       </div>
 
       {errMsg && (
@@ -183,7 +216,7 @@ export function DocumentsPage({ onDataChanged }: Props) {
                     type="text"
                     value={syncQuery}
                     onChange={(e) => setSyncQuery(e.target.value)}
-                    placeholder='Optional Gmail filter (e.g. "China OR has:attachment")'
+                    placeholder='Optional Gmail filter (e.g. "China OR India OR HCP OR Inventory OR has:attachment")'
                     className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
                   />
                   <input
@@ -195,6 +228,9 @@ export function DocumentsPage({ onDataChanged }: Props) {
                     className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
                   />
                 </div>
+                <p className="mt-1.5 text-[11px] text-slate-500">
+                  Tip: Use a Gmail search filter above (e.g. <code className="rounded bg-white px-1">China OR HCP OR Inventory</code>) to avoid pulling unrelated personal newsletters.
+                </p>
                 <label className="mt-2 inline-flex items-center gap-2 text-[11px] text-slate-600">
                   <input
                     type="checkbox"
